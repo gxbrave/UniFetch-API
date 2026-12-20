@@ -12,7 +12,6 @@ import re
 import secrets
 import shutil
 import sqlite3
-import subprocess
 import threading
 import time
 import uuid
@@ -27,10 +26,9 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-import requests
 
 from .api_media import prepare_media
-from .core import MediaKind, ParseError, Platform, _x_public_retry, detect_link, parse
+from .core import DetectedLink, MediaKind, ParseError, ParseResult, Platform, detect_link, parse, with_x_retries
 from .proxy import public_request_url
 from .observability import (RequestLogMiddleware, bind_context, configure_console_logging,
                             event, request_id, step)
@@ -128,6 +126,23 @@ class JobStore:
         with bind_context(job=identity, request=request, step=""):
             self._run(identity, text)
 
+    def _prepare(self, link: DetectedLink, directory: Path) -> tuple[ParseResult, list[dict]]:
+        cookie = "" if link.platform is Platform.X else os.environ.get(f"{link.platform.value.upper()}_COOKIE", "")
+        step("解析作品", platform=link.platform.value)
+        parsed = parse(link.url, cookie=cookie, browser=os.environ.get("BROWSER_PATH") or None, retry_x=False)
+        event("解析完成", platform=parsed.platform.value, media_count=len(parsed.medias),
+              videos=parsed.video_count,
+              images=sum(media.kind is MediaKind.IMAGE and not media.motion_url for media in parsed.medias),
+              live_photos=sum(bool(media.motion_url) for media in parsed.medias),
+              qualities=list(dict.fromkeys(media.quality for media in parsed.medias if media.quality)))
+        if parsed.platform is Platform.DOUYIN and any(media.kind is MediaKind.VIDEO and not media.quality for media in parsed.medias):
+            raise ParseError("未取得最高画质列表，请重新提交", "quality_unavailable")
+        step("准备媒体文件", media_count=len(parsed.medias))
+        # A refreshed X post can change media order. Never mix attempts in one job.
+        if link.platform is Platform.X and directory.exists():
+            shutil.rmtree(directory)
+        return parsed, prepare_media(parsed, directory)
+
     def _run(self, identity: str, text: str):
         directory = self.settings.data_dir / identity
         started = time.monotonic()
@@ -138,30 +153,11 @@ class JobStore:
                 event("任务开始", queue_position=1, waited_ms=round((time.time() - row["created"]) * 1000, 1))
                 self._log_queue()
             link = detect_link(text)
-            platform = link.platform.value.upper()
-            cookie = os.environ.get(f"{platform}_COOKIE", "")
-            step("解析作品", platform=link.platform.value)
-            parsed = parse(text, cookie=cookie, browser=os.environ.get("BROWSER_PATH") or None)
-            event("解析完成", platform=parsed.platform.value, media_count=len(parsed.medias),
-                  videos=parsed.video_count,
-                  images=sum(media.kind is MediaKind.IMAGE and not media.motion_url for media in parsed.medias),
-                  live_photos=sum(bool(media.motion_url) for media in parsed.medias),
-                  qualities=list(dict.fromkeys(media.quality for media in parsed.medias if media.quality)))
-            if parsed.platform is Platform.DOUYIN and any(media.kind is MediaKind.VIDEO and not media.quality for media in parsed.medias):
-                raise ParseError("未取得最高画质列表，请重新提交", "quality_unavailable")
-            step("准备媒体文件", media_count=len(parsed.medias))
-            try:
-                items = prepare_media(parsed, directory)
-            except (ParseError, requests.RequestException, subprocess.SubprocessError):
-                if parsed.platform is not Platform.X or parsed._x_public_used:
-                    raise
-                event("切换备用解析", level=logging.WARNING, reason="media_fetch_failed", attempt=1)
-                step("X 免费备用 API")
-                # Each directory belongs to one job. Discard the partial attempt
-                # before retrying all media so clients see a consistent result.
-                shutil.rmtree(directory, ignore_errors=True)
-                parsed = _x_public_retry(parsed)
-                items = prepare_media(parsed, directory)
+            if link.platform is Platform.X:
+                # Only the final outcome leaves running, including during both retry delays.
+                parsed, items = with_x_retries(lambda: self._prepare(link, directory))
+            else:
+                parsed, items = self._prepare(link, directory)
             self.update(identity, "succeeded", result={"platform": parsed.platform.value, "title": parsed.title,
                                                        "author": parsed.author, "notice": parsed.notice, "media": items})
             event("任务完成", status="succeeded", media_count=len(items),
@@ -177,7 +173,8 @@ class JobStore:
             # Keep platform URLs and cookies out of API responses and log messages.
             code = error.category if isinstance(error, ParseError) else "processing_failed"
             messages = {"blocked": "平台拦截了此次请求，请稍后重试", "network": "平台网络请求失败，请稍后重试",
-                        "access_restricted": "平台未向当前会话开放此作品，可能需要在服务端配置 Cookie",
+                        "no_media": "作品没有可下载的图片或视频",
+                        "no_mp4": "X 作品没有可下载的 MP4 格式",
                         "not_found": "作品不存在或不可见", "unsupported": "链接不受支持或需要在服务端配置平台 Cookie",
                         "quality_unavailable": "未取得最高画质列表，请重新提交"}
             event("任务失败", level=logging.WARNING, status="failed", code=code,

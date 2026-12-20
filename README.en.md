@@ -33,7 +33,6 @@ services:
       DOUYIN_COOKIE: ""
       XIAOHONGSHU_COOKIE: ""
       BILIBILI_COOKIE: ""
-      X_COOKIE: ""
       # Optional settings. Empty = use the default.
       PUBLIC_BASE_URL: ""
       TRUST_PROXY_HEADERS: ""
@@ -65,7 +64,7 @@ Open `http://YOUR_SERVER_IP:8099` after startup. API instructions are at `/docs`
 | Douyin | Videos, pictures, and matching picture/video pairs for Live Photos |
 | Xiaohongshu | Videos and pictures; some posts need a Cookie |
 | Bilibili | Videos; quality depends on login and account access |
-| X / Twitter | Videos, animated GIF videos, and original pictures; a free backup API is used if built-in parsing fails |
+| X / Twitter | Videos, animated GIF videos and original pictures via the public FxTwitter API |
 
 It picks the best quality available for that request. It cannot create a quality level the platform does not offer.
 
@@ -77,7 +76,7 @@ Edit the values in your Compose file, then deploy it again.
 | --- | --- | --- |
 | `API_TOKEN` | Required | Your API key; at least 24 characters |
 | `CONTAINER_PORT` | `8000` | Inside port; the right side of `ports` must match if changed |
-| The four `*_COOKIE` values | Not used | Your login Cookie for each platform |
+| The three `*_COOKIE` values | Not used | Your login Cookie for each platform |
 | `PUBLIC_BASE_URL` | Detected automatically | Usually leave empty; set only for a fixed domain and path |
 | `TRUST_PROXY_HEADERS` | `true` | Use the host and protocol passed by your reverse proxy |
 | `RETENTION_HOURS` | `24` | Hours to keep downloaded files |
@@ -85,7 +84,7 @@ Edit the values in your Compose file, then deploy it again.
 
 `8099:8000` means “server port 8099 connects to container port 8000”. To change only the outside port, edit the left number.
 
-A Cookie is a platform's login pass. Try leaving it empty first. An X Cookie needs both `auth_token` and `ct0`. If a Cookie contains `$`, write it as `$$` in Compose; one literal `$` reaches the container. X Cookies are never sent to the free backup API.
+A Cookie is a platform's login pass. Try leaving it empty first. If a Cookie contains `$`, write it as `$$` in Compose; one literal `$` reaches the container. X requests send only the post ID to FxTwitter and use no account Cookies.
 
 Files and jobs live in a Docker volume. Normal stops and updates keep your data. Expired files are cleaned up automatically.
 
@@ -102,7 +101,7 @@ curl -X POST 'http://localhost:8099/v1/jobs' \
 
 It returns a `poll_url`: “come here to check progress”. Visit it every two seconds using the same Token:
 
-- `queued` / `running`: still getting ready; wait a little.
+- `queued` / `running`: keep waiting. For transient X errors the job stays `running` during retries. It waits 2 seconds before the second attempt and 5 seconds before the third and final attempt.
 - `succeeded`: download the files in `media`, then stop waiting.
 - `failed`: show `error.message`, then stop waiting.
 

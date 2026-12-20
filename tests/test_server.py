@@ -1,9 +1,10 @@
 import json
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -83,41 +84,81 @@ class ApiTest(unittest.TestCase):
             response = client.post("/v1/jobs", json={"text": "http://127.0.0.1/douyin.com/video/12345678901"}, headers=self.headers)
             self.assertEqual(response.status_code, 422)
 
-    def test_x_media_failure_retries_public_once_then_ends_job(self):
-        primary = ParseResult(Platform.X, "primary", "https://x.com/test/status/2115039599554941098",
-                              medias=[Media("https://video.twimg.com/primary.mp4", MediaKind.VIDEO)])
-        public = ParseResult(Platform.X, "public", primary.url, _x_public_used=True,
-                             medias=[Media("https://video.twimg.com/public.mp4", MediaKind.VIDEO)])
+    def test_x_polling_stays_running_until_success_or_exhaustion(self):
+        url = "https://x.com/test/status/2115039599554941098"
+        for success in (True, False):
+            waiting = {delay: threading.Event() for delay in (2, 5)}
+            resume = {delay: threading.Event() for delay in waiting}
+
+            def sleep(delay):
+                waiting[delay].set()
+                if not resume[delay].wait(5):
+                    raise TimeoutError("test timed out")
+
+            missing = Mock(status_code=404)
+            available = Mock(status_code=200)
+            available.json.return_value = {"code": 200, "tweet": {"media": {"all": [
+                {"type": "video", "url": "https://video.twimg.com/test.mp4"},
+            ]}}}
+            responses = [missing, missing, available if success else missing]
+            with self.subTest(success=success), patch("yunx_downloader.core.time", wraps=time) as clock, \
+                    patch("requests.Session.get", side_effect=responses) as get, \
+                    patch("yunx_downloader.server.prepare_media", return_value=[{"kind": "video", "file": "001.mp4"}]), \
+                    TestClient(create_app(self.settings)) as client:
+                clock.sleep.side_effect = sleep
+                job = client.post("/v1/jobs", json={"text": url}, headers=self.headers).json()
+                try:
+                    for attempt, delay in enumerate((2, 5), 1):
+                        self.assertTrue(waiting[delay].wait(2))
+                        current = client.get(job["poll_url"], headers=self.headers).json()
+                        self.assertEqual(current["id"], job["id"])
+                        self.assertEqual(current["status"], "running")
+                        self.assertNotIn("error", current)
+                        self.assertNotIn("media", current)
+                        self.assertEqual(get.call_count, attempt)
+                        resume[delay].set()
+                finally:
+                    for gate in resume.values():
+                        gate.set()
+                for _ in range(100):
+                    result = client.get(job["poll_url"], headers=self.headers).json()
+                    if result["status"] != "running":
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(get.call_count, 3)
+                self.assertEqual(result["status"], "succeeded" if success else "failed")
+                if success:
+                    self.assertNotIn("error", result)
+                    self.assertIn("url", result["media"][0])
+                else:
+                    self.assertNotIn("media", result)
+                    self.assertEqual(result["error"], {"code": "not_found", "message": "作品不存在或不可见"})
+
+    def test_x_parse_and_download_share_attempt_limit(self):
+        result = ParseResult(Platform.X, "post", "https://x.com/test/status/2115039599554941098",
+                             medias=[Media("https://video.twimg.com/media.mp4", MediaKind.VIDEO)])
         store = JobStore(self.settings)
+        identity = "c" * 32
         try:
-            for retry_succeeds in (True, False):
-                identity = ("c" if retry_succeeds else "d") * 32
-                with store.connect() as db:
-                    db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?)", (identity, "queued", time.time(), time.time(), None, None))
-                attempts = []
+            with store.connect() as db:
+                db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?)", (identity, "queued", time.time(), time.time(), None, None))
+            attempts = []
 
-                def prepare(parsed, directory):
-                    attempts.append(parsed)
-                    if len(attempts) == 1:
-                        directory.mkdir()
-                        (directory / "partial.mp4").write_bytes(b"partial")
-                        raise ParseError("download failed", "network")
-                    self.assertFalse((directory / "partial.mp4").exists())
-                    if not retry_succeeds:
-                        raise ParseError("backup failed", "network")
-                    directory.mkdir()
-                    (directory / "001.mp4").write_bytes(b"public media")
-                    return [{"kind": "video", "file": "001.mp4", "quality": "1080P"}]
+            def prepare(parsed, directory):
+                directory.mkdir()
+                attempts.append(parsed)
+                (directory / "partial.mp4").write_bytes(b"partial")
+                raise ParseError("download failed", "network")
 
-                with self.subTest(retry_succeeds=retry_succeeds), \
-                        patch("yunx_downloader.server.parse", return_value=primary), \
-                        patch("yunx_downloader.server.prepare_media", side_effect=prepare), \
-                        patch("yunx_downloader.server._x_public_retry", return_value=public) as fallback:
-                    store.run(identity, primary.url)
-                    fallback.assert_called_once_with(primary)
-                    self.assertEqual(attempts, [primary, public])
-                    job = store.get(identity)
-                    self.assertEqual(job["status"], "succeeded" if retry_succeeds else "failed")
+            with patch("yunx_downloader.server.parse", side_effect=[ParseError("missing", "not_found"), result, result]) as parse, \
+                    patch("yunx_downloader.server.prepare_media", side_effect=prepare), \
+                    patch("yunx_downloader.core.time.sleep"):
+                store.run(identity, result.url)
+            self.assertEqual(parse.call_count, 3)
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(store.get(identity)["status"], "failed")
+            self.assertEqual(json.loads(store.get(identity)["error"])["code"], "network")
+            self.assertFalse((self.settings.data_dir / identity).exists())
         finally:
             store.close()
 

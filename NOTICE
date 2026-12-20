@@ -15,11 +15,10 @@ The full license is supplied in LICENSE. Corresponding source for this running
 version is downloadable at /source.tar.gz. The archive excludes runtime tokens,
 platform cookies, user submissions and downloaded media.
 
-This distribution also incorporates the X/Twitter guest GraphQL and media
+This distribution also incorporates the X/Twitter media
 normalization principles from FxEmbed/FxEmbed, licensed under the MIT License.
 Vendored reference commit:
 2e9097877863050749f7ab555ce0c77a8caa70b4. The upstream license and source are
-included in vendor/fxembed/LICENSE.md and the /source.tar.gz archive. Local
-changes include a Python implementation of the guest token/GraphQL request,
-raw tweet media normalization, and highest-bitrate variant selection inside the
-single UniFetch-API container.
+included in vendor/fxembed/LICENSE.md and the /source.tar.gz archive. The Python
+implementation reads public FxTwitter responses, normalizes photo URLs and
+selects the highest-bitrate MP4 variant.

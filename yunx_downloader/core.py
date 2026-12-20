@@ -13,11 +13,10 @@ import struct
 import subprocess
 import tempfile
 import time
-import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Iterable, Mapping, Optional
+from typing import Callable, Iterable, Mapping, Optional, TypeVar
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import urlopen
 
@@ -78,7 +77,6 @@ class ParseResult:
     medias: list[Media] = field(default_factory=list)
     notice: str = ""
     canonical_url: str = ""
-    _x_public_used: bool = field(default=False, repr=False, compare=False)
 
     @property
     def video_count(self) -> int:
@@ -205,6 +203,7 @@ def parse(
     browser: str | None = None,
     timeout: int = 90,
     quality: int | None = None,
+    retry_x: bool = True,
 ) -> ParseResult:
     """Parse one platform URL or a full pasted sharing sentence."""
 
@@ -216,7 +215,9 @@ def parse(
     if link.platform is Platform.XHS:
         return _parse_xhs(session, link, cookie=cookie)
     if link.platform is Platform.X:
-        return _parse_x(session, link, cookie=cookie)
+        if retry_x:
+            return with_x_retries(lambda: _parse_x(session, link))
+        return _parse_x(session, link)
     return _parse_bilibili(session, link, cookie=cookie, quality=quality)
 
 
@@ -967,53 +968,24 @@ def _parse_xhs(session: requests.Session, link: DetectedLink, *, cookie: str) ->
     raise last_error if isinstance(last_error, ParseError) else ParseError("小红书解析失败")
 
 
-# X guest request and media normalization adapted from FxEmbed/FxEmbed (MIT),
-# commit 2e9097877863050749f7ab555ce0c77a8caa70b4. See vendor/fxembed/UPSTREAM.md.
-_X_API_ROOT = "https://api.x.com"
-_X_GUEST_BEARER = (
-    "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D"
-    "1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
-)
-_X_TWEET_QUERY_ID = "f2sagi1jweVHFkTUIHzmMQ"
-_X_TWEET_FEATURES = {
-    "rweb_video_screen_enabled": False,
-    "profile_label_improvements_pcf_label_in_post_enabled": True,
-    "responsive_web_profile_redirect_enabled": False,
-    "rweb_tipjar_consumption_enabled": False,
-    "verified_phone_label_enabled": False,
-    "creator_subscriptions_tweet_preview_api_enabled": True,
-    "responsive_web_graphql_timeline_navigation_enabled": True,
-    "responsive_web_graphql_skip_user_profile_image_extensions_enabled": False,
-    "premium_content_api_read_enabled": False,
-    "communities_web_enable_tweet_community_results_fetch": True,
-    "c9s_tweet_anatomy_moderator_badge_enabled": True,
-    "responsive_web_grok_analyze_button_fetch_trends_enabled": False,
-    "responsive_web_grok_analyze_post_followups_enabled": True,
-    "responsive_web_jetfuel_frame": True,
-    "responsive_web_grok_share_attachment_enabled": True,
-    "responsive_web_grok_annotations_enabled": True,
-    "articles_preview_enabled": True,
-    "responsive_web_edit_tweet_api_enabled": True,
-    "graphql_is_translatable_rweb_tweet_is_translatable_enabled": True,
-    "view_counts_everywhere_api_enabled": True,
-    "longform_notetweets_consumption_enabled": True,
-    "responsive_web_twitter_article_tweet_consumption_enabled": True,
-    "content_disclosure_indicator_enabled": True,
-    "content_disclosure_ai_generated_indicator_enabled": True,
-    "responsive_web_grok_show_grok_translated_post": True,
-    "responsive_web_grok_analysis_button_from_backend": True,
-    "post_ctas_fetch_enabled": True,
-    "freedom_of_speech_not_reach_fetch_enabled": True,
-    "standardized_nudges_misinfo": True,
-    "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": True,
-    "longform_notetweets_rich_text_read_enabled": True,
-    "longform_notetweets_inline_media_enabled": True,
-    "responsive_web_grok_image_annotation_enabled": True,
-    "responsive_web_grok_imagine_annotation_enabled": True,
-    "responsive_web_grok_community_note_auto_translation_is_enabled": True,
-    "responsive_web_enhance_cards_enabled": False,
-    "tweet_awards_web_tipping_enabled": False,
-}
+# Media selection adapted from FxEmbed/FxEmbed (MIT). See vendor/fxembed/UPSTREAM.md.
+_X_RETRY_DELAYS = (2, 5)
+_T = TypeVar("_T")
+
+
+def with_x_retries(operation: Callable[[], _T]) -> _T:
+    """Share one attempt limit across the whole X operation supplied by the caller."""
+    for attempt, delay in enumerate(_X_RETRY_DELAYS, 1):
+        try:
+            return operation()
+        except (ParseError, requests.RequestException, subprocess.SubprocessError) as error:
+            reason = error.category if isinstance(error, ParseError) else type(error).__name__
+            if reason in ("unsupported", "no_media", "no_mp4"):
+                raise
+            event("X 等待重试", level=logging.WARNING, reason=reason,
+                  next_attempt=attempt + 1, delay_seconds=delay)
+        time.sleep(delay)
+    return operation()
 
 
 def _x_quality_label(width: int, height: int, bitrate: int) -> str:
@@ -1025,10 +997,14 @@ def _x_quality_label(width: int, height: int, bitrate: int) -> str:
     return f"{label} · {bitrate // 1000} kbps" if bitrate else label
 
 
-def _x_video_variant(item: dict) -> tuple[str, str, int, int, int]:
+def _x_video_variant(item: dict) -> tuple[str, str]:
     """Select the highest bitrate MP4; never use a thumbnail or HLS playlist."""
     candidates = []
-    for variant in item.get("variants") or []:
+    variants = list(item.get("formats") or item.get("variants") or [])
+    # FxTwitter sometimes only supplies the selected MP4.
+    if urlsplit(str(item.get("url") or "")).path.lower().endswith(".mp4"):
+        variants.append({"url": item["url"]})
+    for variant in variants:
         if not isinstance(variant, dict):
             continue
         url = _normalise_url(str(variant.get("url") or ""))
@@ -1044,132 +1020,46 @@ def _x_video_variant(item: dict) -> tuple[str, str, int, int, int]:
         height = int(match.group(2)) if match else int(variant.get("height") or item.get("height") or 0)
         candidates.append(((bitrate, width * height), url, width, height, bitrate))
     if not candidates:
-        return "", "", 0, 0, 0
+        return "", ""
     _, url, width, height, bitrate = max(candidates, key=lambda entry: entry[0])
-    return url, _x_quality_label(width, height, bitrate), width, height, bitrate
+    return url, _x_quality_label(width, height, bitrate)
 
 
-def _x_json(response: requests.Response, what: str) -> dict:
-    if response.status_code == 401:
-        raise ParseError("X 会话已失效或需要登录，请检查服务端 X_COOKIE", "unsupported")
-    _raise_http(response, what)
+def _parse_x(session: requests.Session, link: DetectedLink) -> ParseResult:
+    """Fetch public post metadata from FxTwitter without any account credentials."""
+    step("X：请求 FxTwitter 公共 API", parser="public", media_index=0, media_total=0)
+    response = _request(session, f"https://api.fxtwitter.com/status/{link.id}",
+                        headers={"User-Agent": "YunX-Media-API/0.1", "Accept": "application/json"}, timeout=30)
+    _raise_http(response, "FxTwitter")
     try:
         payload = response.json()
-    except ValueError as exc:
-        raise ParseError(f"{what}返回的不是 JSON", "unknown") from exc
-    if not isinstance(payload, dict):
-        raise ParseError(f"{what}返回的数据格式无效", "unknown")
-    errors = payload.get("errors") or []
-    if errors:
-        codes = {error.get("code") for error in errors if isinstance(error, dict)}
-        category = "blocked" if 88 in codes else "unsupported" if codes & {32, 89, 215} else "not_found" if 144 in codes else "unknown"
-        # Upstream messages can contain session details; keep the error stable.
-        raise ParseError("X 拒绝了当前会话的解析请求", category)
-    return payload
+        if not isinstance(payload, dict):
+            raise ParseError("FxTwitter 响应格式异常")
+        code = payload.get("code")
+        if code in (404, 144):
+            raise ParseError("作品不存在或不可见", "not_found")
+        if code in (403, 429):
+            raise ParseError("FxTwitter 请求受限", "blocked")
+        if code not in (None, 200) or not isinstance(payload.get("tweet"), dict):
+            raise ParseError("FxTwitter 未返回有效的作品")
+        return _x_media(payload["tweet"], link)
+    except (ValueError, TypeError, AttributeError) as error:
+        raise ParseError("FxTwitter 响应格式异常") from error
 
 
-def _x_graphql_payload(session: requests.Session, tweet_id: str, *, cookie: str = "") -> dict:
-    """Call X directly in Python, using FxEmbed's token and GraphQL flow."""
-    headers = {
-        "Authorization": _X_GUEST_BEARER,
-        "User-Agent": UA_CHROME,
-        "Accept": "*/*",
-        "Content-Type": "application/json",
-        "Origin": "https://x.com",
-        "Referer": "https://x.com/home",
-        "x-twitter-active-user": "yes",
-        "x-twitter-client-language": "en",
-    }
-    cookie_values = dict(_cookie_pairs(cookie))
-    if cookie_values.get("auth_token"):
-        step("X：使用账号会话")
-        if not cookie_values.get("ct0"):
-            raise ParseError("X_COOKIE 需要同时包含 auth_token 和 ct0", "unsupported")
-        headers.update({
-            "Cookie": cookie,
-            "x-csrf-token": cookie_values["ct0"],
-            "x-twitter-auth-type": "OAuth2Session",
-        })
-    else:
-        step("X：获取访客会话")
-        try:
-            activate = session.post(
-                f"{_X_API_ROOT}/1.1/guest/activate.json",
-                headers=headers, data="", timeout=30, allow_redirects=False,
-            )
-        except requests.RequestException as exc:
-            raise ParseError("X guest 会话请求失败", "network") from exc
-        if activate.status_code in (403, 418, 429):
-            raise ParseError(f"平台风控拦截了请求（HTTP {activate.status_code}）", "blocked")
-        guest_token = str(_x_json(activate, "X guest 会话").get("guest_token") or "")
-        if not guest_token:
-            raise ParseError("X guest 会话未返回 token", "blocked")
-        csrf = uuid.uuid4().hex
-        headers.update({
-            "Cookie": "; ".join((
-                f"guest_id_ads=v1%3A{guest_token}", f"guest_id_marketing=v1%3A{guest_token}",
-                f"guest_id=v1%3A{guest_token}", f"ct0={csrf}",
-            )),
-            "x-csrf-token": csrf,
-            "x-guest-token": guest_token,
-        })
-    step("X：请求作品信息", parser="builtin")
-    response = _request(
-        session,
-        f"{_X_API_ROOT}/graphql/{_X_TWEET_QUERY_ID}/TweetResultByRestId",
-        params={
-            "variables": json.dumps({
-                "tweetId": tweet_id, "withCommunity": False,
-                "includePromotedContent": False, "withVoice": False,
-            }, separators=(",", ":")),
-            "features": json.dumps(_X_TWEET_FEATURES, separators=(",", ":")),
-            "fieldToggles": json.dumps({
-                "withArticleRichContentState": True, "withArticlePlainText": False,
-                "withGrokAnalyze": False, "withDisallowedReplyControls": False,
-            }, separators=(",", ":")),
-        },
-        headers=headers, timeout=30, allow_redirects=False,
-    )
-    return _x_json(response, "X GraphQL")
-
-
-def _parse_x_graphql_payload(payload: dict, link: DetectedLink) -> ParseResult:
-    """Read the requested tweet's media, preserving order and original photos."""
-    result = ((payload.get("data") or {}).get("tweetResult") or {}).get("result")
-    # Visibility wrappers and reposts carry the original Tweet as an inner node.
-    for _ in range(4):
-        if not isinstance(result, dict):
-            break
-        if isinstance(result.get("tweet"), dict):
-            result = result["tweet"]
-            continue
-        legacy = result.get("legacy") or {}
-        repost = legacy.get("retweeted_status_result") or legacy.get("retweeted_status_results") or {}
-        if isinstance(repost.get("result"), dict):
-            result = repost["result"]
-            continue
-        break
-    if not isinstance(result, dict):
-        raise ParseError("X 作品不存在或当前会话不可见", "not_found")
-    if result.get("__typename") in ("TweetUnavailable", "TweetTombstone"):
-        # A tombstone does not prove deletion: X also uses it for guest restrictions.
-        raise ParseError("X 作品对当前会话不可见，可能需要登录", "access_restricted")
-    legacy = result.get("legacy")
-    if not isinstance(legacy, dict):
-        raise ParseError("X 未返回有效的作品数据", "not_found")
-    media_items = ((legacy.get("extended_entities") or {}).get("media")
-                   or (legacy.get("entities") or {}).get("media") or [])
+def _x_media(tweet: dict, link: DetectedLink) -> ParseResult:
+    block = tweet.get("media") or {}
+    entries = block.get("all") or list(block.get("photos") or []) + list(block.get("videos") or [])
     headers = {"User-Agent": UA_CHROME, "Referer": "https://x.com/"}
     medias: list[Media] = []
     cover = ""
-    for item in media_items:
+    for item in entries:
         if not isinstance(item, dict):
             continue
-        kind = str(item.get("type") or "").lower()
-        preview = _normalise_url(str(item.get("media_url_https") or ""))
-        if not cover:
-            cover = preview
-        if kind == "photo" and preview:
+        kind = item.get("type")
+        if kind == "photo" and item.get("url"):
+            preview = _normalise_url(item["url"])
+            cover = cover or preview
             parsed = urlsplit(preview)
             params = parse_qs(parsed.query, keep_blank_values=True)
             params["name"] = ["orig"]
@@ -1177,89 +1067,23 @@ def _parse_x_graphql_payload(payload: dict, link: DetectedLink) -> ParseResult:
                 path=re.sub(r":\w+$", "", parsed.path), query=urlencode(params, doseq=True),
             ))
             medias.append(Media(url=original_url, kind=MediaKind.IMAGE, quality="原图", headers=headers))
-        elif kind in ("video", "animated_gif"):
-            original = item.get("original_info") or {}
-            url, quality, _, _, _ = _x_video_variant({
-                "variants": (item.get("video_info") or {}).get("variants") or [],
-                "width": original.get("width"), "height": original.get("height"),
-            })
+        elif kind in ("video", "gif", "animated_gif"):
+            cover = cover or _normalise_url(item.get("thumbnail_url") or "")
+            url, quality = _x_video_variant(item)
             if not url:
-                raise ParseError("X 视频没有可下载的 MP4 格式", "unsupported")
+                raise ParseError("X 视频没有可下载的 MP4 格式", "no_mp4")
             medias.append(Media(url=url, kind=MediaKind.VIDEO, quality=quality, headers=headers))
     if not medias:
-        raise ParseError("X 作品没有可下载的图片或视频", "not_found")
-    core = result.get("core") or {}
-    user = (core.get("user_results") or core.get("user_result") or {}).get("result") or {}
-    user_core, user_legacy = user.get("core") or {}, user.get("legacy") or {}
-    screen_name = str(user_core.get("screen_name") or user_legacy.get("screen_name") or "i")
-    note = ((result.get("note_tweet") or {}).get("note_tweet_results") or {}).get("result") or {}
-    text = str(note.get("text") or legacy.get("full_text") or "")
-    for item in media_items:
-        if isinstance(item, dict) and item.get("url"):
-            text = text.replace(str(item["url"]), "")
-    entities = note.get("entity_set") or legacy.get("entities") or {}
-    for entity in entities.get("urls") or []:
-        if entity.get("url") and entity.get("expanded_url"):
-            text = text.replace(str(entity["url"]), str(entity["expanded_url"]))
-    text = html.unescape(text).strip() or f"x_{link.id}"
+        raise ParseError("作品没有可下载的图片或视频", "no_media")
+    author = tweet.get("author") or {}
+    screen_name = author.get("screen_name") or "i"
+    text = html.unescape(str(tweet.get("text") or "")).strip() or f"x_{link.id}"
     return ParseResult(
         platform=Platform.X, title=text, text=text, url=link.url, cover=cover,
-        author=str(user_core.get("name") or user_legacy.get("name") or screen_name),
-        canonical_url=f"https://x.com/{screen_name}/status/{result.get('rest_id') or link.id}",
+        author=str(author.get("name") or screen_name),
+        canonical_url=f"https://x.com/{screen_name}/status/{tweet.get('id') or link.id}",
         medias=medias,
     )
-
-
-def _parse_x(session: requests.Session, link: DetectedLink, *, cookie: str = "") -> ParseResult:
-    try:
-        return _parse_x_graphql_payload(_x_graphql_payload(session, link.id, cookie=cookie), link)
-    except ParseError as error:
-        event("切换备用解析", level=logging.WARNING, reason=error.category, attempt=1)
-        return _parse_x_public(session, link)
-
-
-def _parse_x_public(session: requests.Session, link: DetectedLink) -> ParseResult:
-    """Use the free FxTwitter endpoint once, without forwarding X credentials."""
-    step("X：免费备用 API", parser="public")
-    response = _request(session, f"https://api.fxtwitter.com/status/{link.id}",
-                        headers={"User-Agent": "YunX-Media-API/0.1", "Accept": "application/json"}, timeout=30)
-    payload = _x_json(response, "X 备用接口")
-    tweet = payload.get("tweet")
-    if payload.get("code") not in (None, 200) or not isinstance(tweet, dict):
-        category = "not_found" if payload.get("code") in (404, 144) else "unsupported"
-        raise ParseError("X 备用接口未返回可下载的作品", category)
-    block = tweet.get("media") or {}
-    entries = block.get("all") or list(block.get("photos") or []) + list(block.get("videos") or [])
-    media_items = []
-    for item in entries:
-        if not isinstance(item, dict):
-            continue
-        kind = item.get("type")
-        if kind == "mosaic_photo":
-            continue
-        media = {"type": "animated_gif" if kind == "gif" else kind,
-                 "media_url_https": item.get("url") if kind == "photo" else item.get("thumbnail_url"),
-                 "original_info": {"width": item.get("width"), "height": item.get("height")}}
-        if kind in ("video", "gif"):
-            variants = list(item.get("formats") or item.get("variants") or [])
-            # Some public responses expose only the chosen MP4 URL.
-            if urlsplit(str(item.get("url") or "")).path.lower().endswith(".mp4"):
-                variants.append({"url": item["url"], "content_type": "video/mp4"})
-            media["video_info"] = {"variants": variants}
-        media_items.append(media)
-    result = _parse_x_graphql_payload({"data": {"tweetResult": {"result": {
-        "__typename": "Tweet", "rest_id": str(tweet.get("id") or link.id),
-        "core": {"user_results": {"result": {"core": tweet.get("author") or {}}}},
-        "legacy": {"full_text": str(tweet.get("text") or ""), "extended_entities": {"media": media_items}},
-    }}}}, link)
-    result._x_public_used = True
-    return result
-
-
-def _x_public_retry(result: ParseResult) -> ParseResult:
-    """Refresh all media via the public endpoint after an internal download fails."""
-    with requests.Session() as session:
-        return _parse_x_public(session, detect_link(result.url))
 
 
 def _bili_headers(cookie: str) -> dict[str, str]:
@@ -1556,20 +1380,7 @@ def _write_motion_photo(still: Path, motion: Path, output: Path) -> bool:
     return output.stat().st_size > video_length
 
 
-def save_result(result: ParseResult, directory: str | os.PathLike[str], *, cookie: str = "", timeout: int = 120,
-                x_fallback: bool = True) -> list[Path]:
-    """Download media, retrying X through its public parser at most once."""
-    try:
-        return _save_result(result, directory, cookie=cookie, timeout=timeout)
-    except (ParseError, requests.RequestException, subprocess.SubprocessError):
-        if result.platform is not Platform.X or result._x_public_used or not x_fallback:
-            raise
-        refreshed = _x_public_retry(result)
-        refreshed.title = result.title
-        return _save_result(refreshed, directory, timeout=timeout)
-
-
-def _save_result(result: ParseResult, directory: str | os.PathLike[str], *, cookie: str = "", timeout: int = 120) -> list[Path]:
+def save_result(result: ParseResult, directory: str | os.PathLike[str], *, cookie: str = "", timeout: int = 120) -> list[Path]:
     """Download all parsed media and return the resulting paths."""
 
     target_dir = Path(directory)

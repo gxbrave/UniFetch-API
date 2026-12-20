@@ -12,7 +12,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="独立的抖音 / 小红书 / 哔哩哔哩 / X 解析下载器")
     parser.add_argument("url", help="作品链接或完整分享文案")
     parser.add_argument("-o", "--output", default="downloads", help="下载目录，默认 downloads")
-    parser.add_argument("--cookie", default="", help="平台 Cookie，格式为浏览器复制的 Cookie 头；X 为可选")
+    parser.add_argument("--cookie", default="", help="抖音、小红书或哔哩哔哩的 Cookie，X 忽略此选项")
     parser.add_argument("--browser", default=None, help="Chrome/Chromium 可执行文件路径，抖音解析用")
     parser.add_argument("--quality", type=int, default=None, help="B 站清晰度编号，例如 80、112、120")
     parser.add_argument("--parse-only", action="store_true", help="只解析直链，不下载媒体")
@@ -22,7 +22,6 @@ def _parser() -> argparse.ArgumentParser:
 
 def _serialise(result):
     value = asdict(result)
-    value.pop("_x_public_used", None)
     value["platform"] = result.platform.value
     value["medias"] = [dict(item) for item in value["medias"]]
     for item in value["medias"]:

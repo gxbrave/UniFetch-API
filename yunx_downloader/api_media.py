@@ -53,9 +53,7 @@ def prepare_media(result: ParseResult, directory: Path) -> list[dict]:
             kind = "live_photo" if media.motion_url else media.kind.value
             step("下载媒体", media_index=index, media_total=len(result.medias), kind=kind, quality=media.quality)
             if media.kind is MediaKind.VIDEO:
-                # Retry the whole X job at the orchestration layer so refreshed
-                # media order, filenames and reported quality stay consistent.
-                paths = save_result(replace(result, title=stem, medias=[media]), directory, x_fallback=False)
+                paths = save_result(replace(result, title=stem, medias=[media]), directory)
                 path = paths[-1]
                 info = _iphone_container(path)
                 items.append({"kind": "video", "quality": media.quality, "file": path.name,

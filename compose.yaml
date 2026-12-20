@@ -14,7 +14,6 @@ services:
       DOUYIN_COOKIE: ""
       XIAOHONGSHU_COOKIE: ""
       BILIBILI_COOKIE: ""
-      X_COOKIE: ""
       # Optional settings. Empty = use the default.
       PUBLIC_BASE_URL: ""
       TRUST_PROXY_HEADERS: ""

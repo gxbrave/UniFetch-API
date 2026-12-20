@@ -103,6 +103,7 @@ class LoggingTest(unittest.TestCase):
             settings = Settings('test-token-at-least-24-characters', Path(folder))
             with self.assertLogs('yunx.api', level='INFO') as logs, \
                     patch('yunx_downloader.server.parse', side_effect=parse), \
+                    patch('yunx_downloader.core._X_RETRY_DELAYS', (0, 0)), \
                     TestClient(create_app(settings)) as client:
                 headers = {'Authorization': 'Bearer '+settings.token}
                 job = client.post('/v1/jobs', headers=headers,

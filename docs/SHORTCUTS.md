@@ -17,7 +17,15 @@
 
 向 `API地址/v1/jobs` 发起 POST：请求头为 `Authorization: Bearer Token`，请求体 JSON 为 `{"text":"分享文本"}`。
 
-读取返回词典的 `poll_url`，每 2 秒 GET 一次，直到 `status` 为 `succeeded` 或 `failed`。失败时显示 `error.message` 并停止。
+读取返回词典的 `poll_url`，每 2 秒用相同的鉴权请求头 GET 一次。在“重复”内部读取本次响应最外层的 `status`，依次判断它的值。
+
+| `status` | 快捷指令动作 |
+| --- | --- |
+| `succeeded` | 遍历 `media` 并保存，全部完成后停止此快捷指令 |
+| `failed` | 从本次响应中取出 `error` 词典，再取 `message`，显示提醒并停止此快捷指令 |
+| `queued` 或 `running` | 等待 2 秒后继续查询同一个 `poll_url` |
+
+X 遇到临时错误时，服务器最多尝试 3 次，两次重试前分别等待 2 秒和 5 秒。等待和重试期间 `status` 始终为 `running`，快捷指令无需重新提交。
 
 `status = succeeded` 的分支必须放在“重复”内部：完成 `media` 保存后立即执行“停止此快捷指令”。不要把“停止此快捷指令”放在重复动作外，也不要在保存媒体时再次进入任务轮询。一个 Live 图集可能包含多个 `live_photo` 项，媒体遍历完成前继续循环是正常的。
 

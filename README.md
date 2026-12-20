@@ -33,7 +33,6 @@ services:
       DOUYIN_COOKIE: ""
       XIAOHONGSHU_COOKIE: ""
       BILIBILI_COOKIE: ""
-      X_COOKIE: ""
       # Optional settings. Empty = use the default.
       PUBLIC_BASE_URL: ""
       TRUST_PROXY_HEADERS: ""
@@ -65,7 +64,7 @@ volumes:
 | 抖音 | 视频、图片、Live 图的配对图片和动态视频 |
 | 小红书 | 视频、图片；部分内容需要 Cookie |
 | 哔哩哔哩 | 视频；画质取决于登录状态和账号权限 |
-| X / Twitter | 视频、动图视频、原图；内置解析失败时自动使用免费备用 API |
+| X / Twitter | 通过 FxTwitter 公共 API 获取视频、动图视频和原图 |
 
 它会选择这次请求能拿到的最高画质。平台没有提供的画质，它不能变出来。
 
@@ -77,7 +76,7 @@ volumes:
 | --- | --- | --- |
 | `API_TOKEN` | 必须填写 | 保护接口的钥匙，至少 24 个字符 |
 | `CONTAINER_PORT` | `8000` | 容器内端口；修改后，`ports` 右边的数字也要相同 |
-| 四个 `*_COOKIE` | 不使用 | 对应平台的账号登录凭证 |
+| 三个 `*_COOKIE` | 不使用 | 对应平台的账号登录凭证 |
 | `PUBLIC_BASE_URL` | 自动判断 | 通常不用填；需要固定域名和路径时再填 |
 | `TRUST_PROXY_HEADERS` | `true` | 使用反代传来的域名和协议信息 |
 | `RETENTION_HOURS` | `24` | 文件保留多少小时 |
@@ -85,7 +84,7 @@ volumes:
 
 `ports` 中的 `8099:8000` 表示“服务器的 8099 通向容器的 8000”。只想换外面的端口，就改左边的 `8099`。
 
-Cookie 像平台的“登录凭证”。先留空试用，需要登录时再填。X Cookie 需同时包含 `auth_token` 和 `ct0`。Cookie 若含 `$`，在 Compose 中写成 `$$`；它会原样变回一个 `$` 传入容器。X Cookie 不会发给免费备用 API。
+Cookie 像平台的“登录凭证”。先留空试用，需要登录时再填。Cookie 若含 `$`，在 Compose 中写成 `$$`；它会原样变回一个 `$` 传入容器。X 只向 FxTwitter 提交帖子 ID，不使用账号 Cookie。
 
 下载文件和任务放在 Docker 数据卷中。正常停止、更新会保留数据，到期文件会自动清理。
 
@@ -102,7 +101,7 @@ curl -X POST 'http://localhost:8099/v1/jobs' \
 
 它会返回 `poll_url`，意思是“来这里看进度”。带上相同的 Token，每 2 秒查看一次：
 
-- `queued` / `running`：还在准备，稍等。
+- `queued` / `running`：继续等待。X 解析或下载遇到临时错误时，服务端会在同一任务内等待 2 秒、5 秒后重试，最多尝试 3 次，重试期间保持 `running`。
 - `succeeded`：准备好了，下载 `media` 中的文件，然后停止等待。
 - `failed`：显示 `error.message`，然后停止等待。
 

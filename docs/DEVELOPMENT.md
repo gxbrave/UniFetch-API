@@ -50,7 +50,7 @@ unifetch 'https://www.bilibili.com/video/BV1GJ411x7h7' --parse-only --json
 unifetch 'SHARE_TEXT_OR_URL' -o downloads
 ```
 
-`--cookie` accepts a platform Cookie. The API reads the platform-specific Cookie from environment variables instead. The legacy `yunx-downloader` command is retained as an alias.
+`--cookie` accepts a Douyin, Xiaohongshu or Bilibili Cookie. X ignores this option. The API reads the platform-specific Cookie from environment variables instead. The legacy `yunx-downloader` command is retained as an alias.
 
 ## Data flow
 
@@ -61,9 +61,9 @@ unifetch 'SHARE_TEXT_OR_URL' -o downloads
 | Douyin | Resolves sharing links, runs Chromium when needed, reads page/detail data, and selects the best available video stream. Images and motion clips stay paired by image position. |
 | Xiaohongshu | Preserves the sharing token, reads the note's page state, selects a video stream, and requests original images with a page-image fallback. |
 | Bilibili | Reads video metadata and play URLs. With suitable login access, downloads DASH video/audio tracks and merges them without re-encoding. |
-| X | Activates an anonymous guest session or uses optional server-side auth Cookies, then requests `TweetResultByRestId`. Unwraps visibility/repost containers and selects original photos or the highest-bitrate MP4. |
+| X | Uses only `https://api.fxtwitter.com/status/{id}` and selects original photos or the highest-bitrate MP4. No X account credentials are used. |
 
-If built-in X parsing fails, or downloading/validating its media fails, the job switches at most once to the free `https://api.fxtwitter.com/status/{id}` endpoint. The public request does not receive the X account Cookie. Failed public requests or media downloads end the job as `failed`.
+X API jobs share three attempts across parsing and media preparation. A temporary error, including HTTP 404, triggers waits of 2 and then 5 seconds. Each retry refreshes the metadata and discards partial media before downloading. The same job remains `running` until it succeeds, runs out of attempts, or encounters a definitive error such as a post without media. Standalone `parse()` applies the same retry schedule to metadata retrieval.
 
 Live images expose an ordered still/motion pair and an Android Motion Photo JPEG. iPhone Live Photo creation belongs to the chosen third-party Shortcut library.
 
@@ -72,4 +72,4 @@ Live images expose an ordered still/motion pair and an Android Motion Photo JPEG
 - [YunX-Desktop](https://github.com/tidain/YunX-Desktop), reference commit `00a030f778a65840e9be65baecb15497a94b04ec`, AGPL-3.0. Adapted modules are listed in [NOTICE](../NOTICE).
 - [FxEmbed](https://github.com/FxEmbed/FxEmbed), reference commit `2e9097877863050749f7ab555ce0c77a8caa70b4`, MIT. Relevant unchanged reference files and the license are in [vendor/fxembed](../vendor/fxembed/UPSTREAM.md).
 
-Platform page structures, GraphQL query IDs and access rules can change. Cookie support is optional and does not guarantee access to a given post or quality tier.
+Platform page structures, API responses and access rules can change. Cookie support is optional and does not guarantee access to a given post or quality tier.
