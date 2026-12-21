@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import requests
 
@@ -9,6 +9,7 @@ from yunx_downloader.core import MediaKind, ParseError, parse
 
 URL = "https://x.com/test/status/2115039599554941098"
 ENDPOINT = "https://api.fxtwitter.com/status/2115039599554941098"
+VX = "https://api.vxtwitter.com/i/status/2115039599554941098"
 PHOTO = {"type": "photo", "url": "https://pbs.twimg.com/media/a.jpg:large?name=small&format=jpg"}
 GIF = {"type": "gif", "url": "https://video.twimg.com/gif.mp4?tag=1"}
 VIDEO = {
@@ -33,6 +34,16 @@ def post(media):
         "id": "2115039599554941098", "text": "完整长文 &amp; 图片",
         "author": {"name": "tester", "screen_name": "test"}, "media": media,
     }})
+
+
+def vx_post():
+    return response({"tweetID": "2115039599554941098", "text": "Vx &amp; text",
+                     "user_name": "test author", "user_screen_name": "test",
+                     "media_extended": [
+                         {"type": "video", "url": "https://video.twimg.com/high.mp4?tag=1",
+                          "size": {"width": 720, "height": 1280}},
+                         {"type": "image", "url": PHOTO["url"]},
+                     ]})
 
 
 class XTest(unittest.TestCase):
@@ -64,31 +75,46 @@ class XTest(unittest.TestCase):
         self.assertEqual(get.call_args.args[0], ENDPOINT)
         self.assertEqual((result.image_count, result.video_count), (1, 1))
 
-    def test_transient_errors_retry_then_stop_on_success(self):
+    def test_switches_immediately_to_vx_and_preserves_order(self):
         for failure in (requests.Timeout(), response({}, 404), response({"code": 404}), response({}, 503),
-                        response({}, 429), response(None), response({"code": 500})):
+                        response({}, 429), response(None), response({"code": 500}), post({"all": []})):
             with self.subTest(failure=failure), patch("yunx_downloader.core.time.sleep") as sleep, \
-                    patch("requests.Session.get", side_effect=[failure, post({"all": [PHOTO]})]) as get:
+                    patch("requests.Session.get", side_effect=[failure, vx_post()]) as get:
+                result = parse(URL + "?s=private", cookie="private")
+                self.assertEqual([c.args[0] for c in get.call_args_list], [ENDPOINT, VX])
+                self.assertNotIn("private", str(get.call_args_list))
+                sleep.assert_not_called()
+                self.assertEqual(result.author, "test author")
+                self.assertEqual(result.text, "Vx & text")
+                self.assertEqual(result.canonical_url, URL)
+                video, photo = result.medias
+                self.assertEqual(video.kind, MediaKind.VIDEO)
+                self.assertEqual(video.quality, "720P")
+                self.assertEqual(video.url, "https://video.twimg.com/high.mp4?tag=1")
+                self.assertEqual(photo.kind, MediaKind.IMAGE)
+                self.assertEqual(photo.url, "https://pbs.twimg.com/media/a.jpg?name=orig&format=jpg")
+
+    def test_unusable_vx_waits_then_retries_fx(self):
+        html = response({})
+        html._content = b"<html>Unavailable</html>"
+        wrong_post = response({"tweetID": "123", "media_extended": [GIF]})
+        unsafe_url = response({"tweetID": URL.split("/")[-1], "media_extended": [
+            {"type": "image", "url": "https://pbs.twimg.com.invalid/image.jpg"},
+        ]})
+        for failure in (html, wrong_post, unsafe_url, requests.Timeout(), response({}, 404)):
+            with self.subTest(failure=failure), patch("yunx_downloader.core.time.sleep") as sleep, \
+                    patch("requests.Session.get", side_effect=[response({}, 404), failure, post({"all": [PHOTO]})]) as get:
                 self.assertEqual(parse(URL).image_count, 1)
-                self.assertEqual(get.call_count, 2)
-                sleep.assert_called_once_with(2)
+                self.assertEqual([c.args[0] for c in get.call_args_list], [ENDPOINT, VX, ENDPOINT])
+                sleep.assert_called_once_with(3)
 
     def test_last_error_is_preserved(self):
-        with patch("yunx_downloader.core.time.sleep") as sleep, \
-                patch("requests.Session.get", side_effect=[response({}, 503), requests.Timeout(), response({}, 404)]) as get:
-            with self.assertRaises(ParseError) as error:
-                parse(URL)
-        self.assertEqual(error.exception.category, "not_found")
-        self.assertEqual(get.call_count, 3)
-        self.assertEqual(sleep.call_args_list, [call(2), call(5)])
-
-    def test_no_media_or_hls_only_is_terminal(self):
         hls = {"type": "video", "thumbnail_url": PHOTO["url"], "variants": [{"url": "https://video.twimg.com/p.m3u8"}]}
-        for entries, category in (([], "no_media"), ([hls], "no_mp4")):
+        for final, category in ((response({}, 404), "not_found"), (post({}), "no_media"), (post({"all": [hls]}), "no_mp4")):
             with self.subTest(category=category), patch("yunx_downloader.core.time.sleep") as sleep, \
-                    patch("requests.Session.get", return_value=post({"all": entries})) as get:
+                    patch("requests.Session.get", side_effect=[response({}, 503), requests.Timeout(), final]) as get:
                 with self.assertRaises(ParseError) as error:
                     parse(URL)
                 self.assertEqual(error.exception.category, category)
-                get.assert_called_once()
-                sleep.assert_not_called()
+                self.assertEqual(get.call_count, 3)
+                sleep.assert_called_once_with(3)

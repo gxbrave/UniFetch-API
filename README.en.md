@@ -64,7 +64,7 @@ Open `http://YOUR_SERVER_IP:8099` after startup. API instructions are at `/docs`
 | Douyin | Videos, pictures, and matching picture/video pairs for Live Photos |
 | Xiaohongshu | Videos and pictures; some posts need a Cookie |
 | Bilibili | Videos; quality depends on login and account access |
-| X / Twitter | Videos, animated GIF videos and original pictures via the public FxTwitter API |
+| X / Twitter | Videos, animated GIF videos and original pictures via the public FxTwitter and VxTwitter APIs |
 
 It picks the best quality available for that request. It cannot create a quality level the platform does not offer.
 
@@ -84,7 +84,7 @@ Edit the values in your Compose file, then deploy it again.
 
 `8099:8000` means “server port 8099 connects to container port 8000”. To change only the outside port, edit the left number.
 
-A Cookie is a platform's login pass. Try leaving it empty first. If a Cookie contains `$`, write it as `$$` in Compose; one literal `$` reaches the container. X requests send only the post ID to FxTwitter and use no account Cookies.
+A Cookie is a platform's login pass. Try leaving it empty first. If a Cookie contains `$`, write it as `$$` in Compose; one literal `$` reaches the container. X requests send only the post ID to FxTwitter and VxTwitter and use no account Cookies.
 
 Files and jobs live in a Docker volume. Normal stops and updates keep your data. Expired files are cleaned up automatically.
 
@@ -101,7 +101,7 @@ curl -X POST 'http://localhost:8099/v1/jobs' \
 
 It returns a `poll_url`: “come here to check progress”. Visit it every two seconds using the same Token:
 
-- `queued` / `running`: keep waiting. For transient X errors the job stays `running` during retries. It waits 2 seconds before the second attempt and 5 seconds before the third and final attempt.
+- `queued` / `running`: keep waiting. For X, the server tries FxTwitter first and switches immediately to VxTwitter on failure. If both fail, it waits 3 seconds before one last FxTwitter attempt. The job stays `running` throughout.
 - `succeeded`: download the files in `media`, then stop waiting.
 - `failed`: show `error.message`, then stop waiting.
 

@@ -28,7 +28,7 @@ Read the returned `poll_url` from the dictionary.
 
 ## 3. Check progress
 
-Every two seconds, GET `poll_url` using the same Authorization header. Read the top-level `status` from each response. X jobs stay `running` during retries, including the 2-second and 5-second waits. Keep polling the same URL.
+Every two seconds, GET `poll_url` using the same Authorization header. Read the top-level `status` from each response. X jobs stay `running` during retries, including the immediate switch to VxTwitter and the 3-second wait before a final FxTwitter attempt. Keep polling the same URL.
 
 - `queued` or `running`: wait and check again.
 - `failed`: show `error.message` and stop the Shortcut.

@@ -9,6 +9,7 @@ to Python. It is not a runnable FxEmbed deployment and contains no Node
 dependencies or account credentials.
 
 `yunx_downloader/core.py` reads public post metadata from
-`https://api.fxtwitter.com/status/{id}` without account credentials. It
-normalizes original photo URLs and selects MP4 variants from that response.
+`https://api.fxtwitter.com/status/{id}` and uses VxTwitter as a fallback.
+Both requests use only the post ID, without account credentials. The Python
+code normalizes original photo URLs and selects MP4 variants.
 The TypeScript files here are upstream references only.

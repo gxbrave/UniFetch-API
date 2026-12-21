@@ -16,11 +16,12 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Callable, Iterable, Mapping, Optional, TypeVar
+from typing import Callable, Iterable, Literal, Mapping, Optional, TypeVar
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import urlopen
 
 import requests
+from PIL import UnidentifiedImageError
 
 from .observability import event, step
 
@@ -45,6 +46,9 @@ class Platform(str, Enum):
     XHS = "xiaohongshu"
     BILIBILI = "bilibili"
     X = "x"
+
+
+XProvider = Literal["FxTwitter", "VxTwitter"]
 
 
 class MediaKind(str, Enum):
@@ -204,6 +208,7 @@ def parse(
     timeout: int = 90,
     quality: int | None = None,
     retry_x: bool = True,
+    x_provider: XProvider | None = None,
 ) -> ParseResult:
     """Parse one platform URL or a full pasted sharing sentence."""
 
@@ -215,9 +220,9 @@ def parse(
     if link.platform is Platform.XHS:
         return _parse_xhs(session, link, cookie=cookie)
     if link.platform is Platform.X:
-        if retry_x:
-            return with_x_retries(lambda: _parse_x(session, link))
-        return _parse_x(session, link)
+        if retry_x and x_provider is None:
+            return with_x_retries(lambda provider: _parse_x(session, link, provider))
+        return _parse_x(session, link, x_provider or "FxTwitter")
     return _parse_bilibili(session, link, cookie=cookie, quality=quality)
 
 
@@ -969,23 +974,24 @@ def _parse_xhs(session: requests.Session, link: DetectedLink, *, cookie: str) ->
 
 
 # Media selection adapted from FxEmbed/FxEmbed (MIT). See vendor/fxembed/UPSTREAM.md.
-_X_RETRY_DELAYS = (2, 5)
+_X_ATTEMPTS: tuple[tuple[XProvider, int], ...] = (("FxTwitter", 0), ("VxTwitter", 0), ("FxTwitter", 3))
 _T = TypeVar("_T")
 
 
-def with_x_retries(operation: Callable[[], _T]) -> _T:
-    """Share one attempt limit across the whole X operation supplied by the caller."""
-    for attempt, delay in enumerate(_X_RETRY_DELAYS, 1):
+def with_x_retries(operation: Callable[[XProvider], _T]) -> _T:
+    """Share one attempt limit across metadata lookup and media preparation."""
+    for attempt, (provider, delay) in enumerate(_X_ATTEMPTS, 1):
+        if delay:
+            time.sleep(delay)
         try:
-            return operation()
-        except (ParseError, requests.RequestException, subprocess.SubprocessError) as error:
-            reason = error.category if isinstance(error, ParseError) else type(error).__name__
-            if reason in ("unsupported", "no_media", "no_mp4"):
+            return operation(provider)
+        except (ParseError, requests.RequestException, subprocess.SubprocessError, UnidentifiedImageError) as error:
+            if attempt == len(_X_ATTEMPTS):
                 raise
-            event("X 等待重试", level=logging.WARNING, reason=reason,
-                  next_attempt=attempt + 1, delay_seconds=delay)
-        time.sleep(delay)
-    return operation()
+            next_provider, wait = _X_ATTEMPTS[attempt]
+            event("X 切换公共接口", level=logging.WARNING, provider=provider, attempt=attempt,
+                  reason=error.category if isinstance(error, ParseError) else type(error).__name__,
+                  next_provider=next_provider, delay_seconds=wait)
 
 
 def _x_quality_label(width: int, height: int, bitrate: int) -> str:
@@ -1025,26 +1031,49 @@ def _x_video_variant(item: dict) -> tuple[str, str]:
     return url, _x_quality_label(width, height, bitrate)
 
 
-def _parse_x(session: requests.Session, link: DetectedLink) -> ParseResult:
-    """Fetch public post metadata from FxTwitter without any account credentials."""
-    step("X：请求 FxTwitter 公共 API", parser="public", media_index=0, media_total=0)
-    response = _request(session, f"https://api.fxtwitter.com/status/{link.id}",
+def _vx_tweet(payload: dict) -> dict:
+    """Map VxTwitter's ordered media and flat author fields to the shared format."""
+    media = []
+    for item in payload.get("media_extended") or []:
+        size = item.get("size") or {}
+        kind = item.get("type")
+        if kind not in ("image", "photo", "video", "gif", "animated_gif") or not item.get("url"):
+            raise ParseError("VxTwitter 媒体信息不完整")
+        media.append({"type": "photo" if kind == "image" else kind,
+                      "url": item["url"], "thumbnail_url": item.get("thumbnail_url"),
+                      "width": size.get("width"), "height": size.get("height")})
+    return {"id": payload.get("tweetID"), "text": payload.get("text"),
+            "author": {"name": payload.get("user_name"), "screen_name": payload.get("user_screen_name")},
+            "media": {"all": media}}
+
+
+def _parse_x(session: requests.Session, link: DetectedLink, provider: XProvider) -> ParseResult:
+    """Send only the numeric post ID to one public API without account credentials."""
+    step(f"X：请求 {provider} 公共 API", provider=provider, media_index=0, media_total=0)
+    base = "https://api.vxtwitter.com/i/status/" if provider == "VxTwitter" else "https://api.fxtwitter.com/status/"
+    response = _request(session, base + link.id, allow_redirects=False,
                         headers={"User-Agent": "YunX-Media-API/0.1", "Accept": "application/json"}, timeout=30)
-    _raise_http(response, "FxTwitter")
+    _raise_http(response, provider)
     try:
         payload = response.json()
         if not isinstance(payload, dict):
-            raise ParseError("FxTwitter 响应格式异常")
+            raise ParseError(f"{provider} 响应格式异常")
         code = payload.get("code")
         if code in (404, 144):
             raise ParseError("作品不存在或不可见", "not_found")
         if code in (403, 429):
-            raise ParseError("FxTwitter 请求受限", "blocked")
-        if code not in (None, 200) or not isinstance(payload.get("tweet"), dict):
-            raise ParseError("FxTwitter 未返回有效的作品")
-        return _x_media(payload["tweet"], link)
+            raise ParseError(f"{provider} 请求受限", "blocked")
+        tweet = _vx_tweet(payload) if provider == "VxTwitter" else payload.get("tweet")
+        if code not in (None, 200) or not isinstance(tweet, dict) or str(tweet.get("id")) != link.id:
+            raise ParseError(f"{provider} 未返回请求的作品")
+        result = _x_media(tweet, link)
+        for item in result.medias:
+            url = urlsplit(item.url)
+            if url.scheme != "https" or url.netloc not in ("pbs.twimg.com", "video.twimg.com"):
+                raise ParseError(f"{provider} 返回了无效的媒体地址")
+        return result
     except (ValueError, TypeError, AttributeError) as error:
-        raise ParseError("FxTwitter 响应格式异常") from error
+        raise ParseError(f"{provider} 响应格式异常") from error
 
 
 def _x_media(tweet: dict, link: DetectedLink) -> ParseResult:

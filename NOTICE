@@ -20,5 +20,5 @@ normalization principles from FxEmbed/FxEmbed, licensed under the MIT License.
 Vendored reference commit:
 2e9097877863050749f7ab555ce0c77a8caa70b4. The upstream license and source are
 included in vendor/fxembed/LICENSE.md and the /source.tar.gz archive. The Python
-implementation reads public FxTwitter responses, normalizes photo URLs and
+implementation reads public FxTwitter and VxTwitter responses, normalizes photo URLs and
 selects the highest-bitrate MP4 variant.

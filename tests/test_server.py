@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from yunx_downloader.core import ParseError, ParseResult, Platform, Media, MediaKind
 from yunx_downloader.server import JobStore, Settings, create_app
@@ -87,36 +88,42 @@ class ApiTest(unittest.TestCase):
     def test_x_polling_stays_running_until_success_or_exhaustion(self):
         url = "https://x.com/test/status/2115039599554941098"
         for success in (True, False):
-            waiting = {delay: threading.Event() for delay in (2, 5)}
-            resume = {delay: threading.Event() for delay in waiting}
+            waiting = {phase: threading.Event() for phase in ("vx", "wait")}
+            resume = {phase: threading.Event() for phase in waiting}
 
-            def sleep(delay):
-                waiting[delay].set()
-                if not resume[delay].wait(5):
+            def pause(phase):
+                waiting[phase].set()
+                if not resume[phase].wait(5):
                     raise TimeoutError("test timed out")
 
             missing = Mock(status_code=404)
             available = Mock(status_code=200)
-            available.json.return_value = {"code": 200, "tweet": {"media": {"all": [
+            available.json.return_value = {"code": 200, "tweet": {"id": url.split("/")[-1], "media": {"all": [
                 {"type": "video", "url": "https://video.twimg.com/test.mp4"},
             ]}}}
-            responses = [missing, missing, available if success else missing]
+            responses = iter([missing, missing, available if success else missing])
+
+            def request(endpoint, **kwargs):
+                if "api.vxtwitter.com" in endpoint:
+                    pause("vx")
+                return next(responses)
+
             with self.subTest(success=success), patch("yunx_downloader.core.time", wraps=time) as clock, \
-                    patch("requests.Session.get", side_effect=responses) as get, \
+                    patch("requests.Session.get", side_effect=request) as get, \
                     patch("yunx_downloader.server.prepare_media", return_value=[{"kind": "video", "file": "001.mp4"}]), \
                     TestClient(create_app(self.settings)) as client:
-                clock.sleep.side_effect = sleep
+                clock.sleep.side_effect = lambda delay: pause("wait")
                 job = client.post("/v1/jobs", json={"text": url}, headers=self.headers).json()
                 try:
-                    for attempt, delay in enumerate((2, 5), 1):
-                        self.assertTrue(waiting[delay].wait(2))
+                    for phase in ("vx", "wait"):
+                        self.assertTrue(waiting[phase].wait(2))
                         current = client.get(job["poll_url"], headers=self.headers).json()
                         self.assertEqual(current["id"], job["id"])
                         self.assertEqual(current["status"], "running")
                         self.assertNotIn("error", current)
                         self.assertNotIn("media", current)
-                        self.assertEqual(get.call_count, attempt)
-                        resume[delay].set()
+                        self.assertEqual(get.call_count, 2)
+                        resume[phase].set()
                 finally:
                     for gate in resume.values():
                         gate.set()
@@ -125,6 +132,7 @@ class ApiTest(unittest.TestCase):
                     if result["status"] != "running":
                         break
                     time.sleep(0.01)
+                clock.sleep.assert_called_once_with(3)
                 self.assertEqual(get.call_count, 3)
                 self.assertEqual(result["status"], "succeeded" if success else "failed")
                 if success:
@@ -132,7 +140,41 @@ class ApiTest(unittest.TestCase):
                     self.assertIn("url", result["media"][0])
                 else:
                     self.assertNotIn("media", result)
-                    self.assertEqual(result["error"], {"code": "not_found", "message": "作品不存在或不可见"})
+                    self.assertEqual(result["error"], {"code": "not_found", "message": "公共接口未能获取这条 X 帖子，可能暂时不可见，请稍后重试"})
+
+    def test_x_invalid_image_switches_to_vx_and_serves_only_the_new_result(self):
+        sid = "2115039599554941098"
+        fx = Mock(status_code=200)
+        fx.json.return_value = {"tweet": {"id": sid, "media": {"all": [
+            {"type": "photo", "url": "https://pbs.twimg.com/media/a.jpg"},
+        ]}}}
+        vx = Mock(status_code=200)
+        vx.json.return_value = {"tweetID": sid, "text": "backup", "media_extended": [
+            {"type": "image", "url": "https://pbs.twimg.com/media/b.jpg"},
+        ]}
+
+        def download(session, url, path, headers, **kwargs):
+            if "/a.jpg" in url:
+                path.write_bytes(b"invalid data")
+            else:
+                self.assertFalse(path.exists())
+                Image.new("RGB", (24, 32)).save(path, "JPEG")
+
+        with patch("requests.Session.get", side_effect=[fx, vx]) as get, \
+                patch("yunx_downloader.api_media._download_file", side_effect=download), \
+                TestClient(create_app(self.settings)) as client:
+            job = client.post("/v1/jobs", json={"text": "https://x.com/i/status/" + sid}, headers=self.headers).json()
+            for _ in range(100):
+                result = client.get(job["poll_url"], headers=self.headers).json()
+                if result["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.01)
+            self.assertEqual(result["status"], "succeeded")
+            self.assertEqual(result["title"], "backup")
+            self.assertEqual(get.call_count, 2)
+            self.assertIn("api.vxtwitter.com", get.call_args.args[0])
+            self.assertEqual(result["media"][0]["width"], 24)
+            self.assertTrue(client.get(result["media"][0]["url"]).content.startswith(b"\xff\xd8"))
 
     def test_x_parse_and_download_share_attempt_limit(self):
         result = ParseResult(Platform.X, "post", "https://x.com/test/status/2115039599554941098",
@@ -154,7 +196,7 @@ class ApiTest(unittest.TestCase):
                     patch("yunx_downloader.server.prepare_media", side_effect=prepare), \
                     patch("yunx_downloader.core.time.sleep"):
                 store.run(identity, result.url)
-            self.assertEqual(parse.call_count, 3)
+            self.assertEqual([c.kwargs["x_provider"] for c in parse.call_args_list], ["FxTwitter", "VxTwitter", "FxTwitter"])
             self.assertEqual(len(attempts), 2)
             self.assertEqual(store.get(identity)["status"], "failed")
             self.assertEqual(json.loads(store.get(identity)["error"])["code"], "network")

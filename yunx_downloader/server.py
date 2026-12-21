@@ -28,7 +28,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from .api_media import prepare_media
-from .core import DetectedLink, MediaKind, ParseError, ParseResult, Platform, detect_link, parse, with_x_retries
+from .core import DetectedLink, MediaKind, ParseError, ParseResult, Platform, XProvider, detect_link, parse, with_x_retries
 from .proxy import public_request_url
 from .observability import (RequestLogMiddleware, bind_context, configure_console_logging,
                             event, request_id, step)
@@ -126,10 +126,10 @@ class JobStore:
         with bind_context(job=identity, request=request, step=""):
             self._run(identity, text)
 
-    def _prepare(self, link: DetectedLink, directory: Path) -> tuple[ParseResult, list[dict]]:
+    def _prepare(self, link: DetectedLink, directory: Path, x_provider: XProvider | None = None) -> tuple[ParseResult, list[dict]]:
         cookie = "" if link.platform is Platform.X else os.environ.get(f"{link.platform.value.upper()}_COOKIE", "")
         step("解析作品", platform=link.platform.value)
-        parsed = parse(link.url, cookie=cookie, browser=os.environ.get("BROWSER_PATH") or None, retry_x=False)
+        parsed = parse(link.url, cookie=cookie, browser=os.environ.get("BROWSER_PATH") or None, x_provider=x_provider)
         event("解析完成", platform=parsed.platform.value, media_count=len(parsed.medias),
               videos=parsed.video_count,
               images=sum(media.kind is MediaKind.IMAGE and not media.motion_url for media in parsed.medias),
@@ -146,6 +146,7 @@ class JobStore:
     def _run(self, identity: str, text: str):
         directory = self.settings.data_dir / identity
         started = time.monotonic()
+        link = None
         try:
             with self.lock:
                 row = self.get(identity)
@@ -154,8 +155,8 @@ class JobStore:
                 self._log_queue()
             link = detect_link(text)
             if link.platform is Platform.X:
-                # Only the final outcome leaves running, including during both retry delays.
-                parsed, items = with_x_retries(lambda: self._prepare(link, directory))
+                # Keep the job running across provider switches and the final wait.
+                parsed, items = with_x_retries(lambda provider: self._prepare(link, directory, provider))
             else:
                 parsed, items = self._prepare(link, directory)
             self.update(identity, "succeeded", result={"platform": parsed.platform.value, "title": parsed.title,
@@ -177,6 +178,8 @@ class JobStore:
                         "no_mp4": "X 作品没有可下载的 MP4 格式",
                         "not_found": "作品不存在或不可见", "unsupported": "链接不受支持或需要在服务端配置平台 Cookie",
                         "quality_unavailable": "未取得最高画质列表，请重新提交"}
+            if link and link.platform is Platform.X:
+                messages["not_found"] = "公共接口未能获取这条 X 帖子，可能暂时不可见，请稍后重试"
             event("任务失败", level=logging.WARNING, status="failed", code=code,
                   error_type=type(error).__name__, message=messages.get(code, "媒体处理失败，请重新提交"),
                   elapsed_ms=round((time.monotonic() - started) * 1000, 1))
@@ -238,7 +241,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await asyncio.to_thread(store.close)
             event("服务停止")
 
-    app = FastAPI(title="UniFetch-API", version="1.0.0", lifespan=lifespan,
+    app = FastAPI(title="UniFetch-API", version="1.1.0", lifespan=lifespan,
                   description="提交分享文本，轮询任务状态，再下载媒体。对应源码可从 /source.tar.gz 获取。")
 
     @app.middleware("http")

@@ -17,7 +17,7 @@ docker compose -f compose.yaml -f compose.build.yaml up -d --build
 
 The override switches the image to `unifetch-api:local` and adds the local build context. It is not required for normal installation. `.env.example` is only a reference list of settings; the installation Compose uses values directly in its environment section.
 
-Images for amd64 and arm64 are built and published by GitHub Actions after tests pass. The public installation file has no build context, extra file dependency, or second service.
+Images for amd64 and arm64 are built and published by GitHub Actions after tests pass. The public installation file has no build context, extra file dependency, or second service. To release a version, push the main branch together with a matching `v<project.version>` tag on the same commit. The workflow publishes that image tag alongside `latest` and the commit tag.
 
 ## Run tests
 
@@ -61,9 +61,9 @@ unifetch 'SHARE_TEXT_OR_URL' -o downloads
 | Douyin | Resolves sharing links, runs Chromium when needed, reads page/detail data, and selects the best available video stream. Images and motion clips stay paired by image position. |
 | Xiaohongshu | Preserves the sharing token, reads the note's page state, selects a video stream, and requests original images with a page-image fallback. |
 | Bilibili | Reads video metadata and play URLs. With suitable login access, downloads DASH video/audio tracks and merges them without re-encoding. |
-| X | Uses only `https://api.fxtwitter.com/status/{id}` and selects original photos or the highest-bitrate MP4. No X account credentials are used. |
+| X | Uses `https://api.fxtwitter.com/status/{id}` and `https://api.vxtwitter.com/i/status/{id}`. Selects original photos and the highest-bitrate available MP4. VxTwitter normally supplies a single video URL. No X account credentials are used. |
 
-X API jobs share three attempts across parsing and media preparation. A temporary error, including HTTP 404, triggers waits of 2 and then 5 seconds. Each retry refreshes the metadata and discards partial media before downloading. The same job remains `running` until it succeeds, runs out of attempts, or encounters a definitive error such as a post without media. Standalone `parse()` applies the same retry schedule to metadata retrieval.
+X API jobs share three attempts across parsing and media preparation. On failure the server switches from FxTwitter to VxTwitter immediately. If that fails too, it waits 3 seconds and tries FxTwitter once more. Each retry refreshes the metadata and discards partial media before downloading. The same job remains `running` until it succeeds or runs out of attempts. Standalone `parse()` applies the same retry schedule to metadata retrieval.
 
 Live images expose an ordered still/motion pair and an Android Motion Photo JPEG. iPhone Live Photo creation belongs to the chosen third-party Shortcut library.
 

@@ -64,7 +64,7 @@ volumes:
 | 抖音 | 视频、图片、Live 图的配对图片和动态视频 |
 | 小红书 | 视频、图片；部分内容需要 Cookie |
 | 哔哩哔哩 | 视频；画质取决于登录状态和账号权限 |
-| X / Twitter | 通过 FxTwitter 公共 API 获取视频、动图视频和原图 |
+| X / Twitter | 通过 FxTwitter 和 VxTwitter 公共 API 获取视频、动图视频和原图 |
 
 它会选择这次请求能拿到的最高画质。平台没有提供的画质，它不能变出来。
 
@@ -84,7 +84,7 @@ volumes:
 
 `ports` 中的 `8099:8000` 表示“服务器的 8099 通向容器的 8000”。只想换外面的端口，就改左边的 `8099`。
 
-Cookie 像平台的“登录凭证”。先留空试用，需要登录时再填。Cookie 若含 `$`，在 Compose 中写成 `$$`；它会原样变回一个 `$` 传入容器。X 只向 FxTwitter 提交帖子 ID，不使用账号 Cookie。
+Cookie 像平台的“登录凭证”。先留空试用，需要登录时再填。Cookie 若含 `$`，在 Compose 中写成 `$$`；它会原样变回一个 `$` 传入容器。X 只向 FxTwitter 和 VxTwitter 提交帖子 ID，不使用账号 Cookie。
 
 下载文件和任务放在 Docker 数据卷中。正常停止、更新会保留数据，到期文件会自动清理。
 
@@ -101,7 +101,7 @@ curl -X POST 'http://localhost:8099/v1/jobs' \
 
 它会返回 `poll_url`，意思是“来这里看进度”。带上相同的 Token，每 2 秒查看一次：
 
-- `queued` / `running`：继续等待。X 解析或下载遇到临时错误时，服务端会在同一任务内等待 2 秒、5 秒后重试，最多尝试 3 次，重试期间保持 `running`。
+- `queued` / `running`：继续等待。X 优先使用 FxTwitter，失败后立即切换到 VxTwitter。两者都失败时，等待 3 秒再试一次 FxTwitter。整个过程保持 `running`。
 - `succeeded`：准备好了，下载 `media` 中的文件，然后停止等待。
 - `failed`：显示 `error.message`，然后停止等待。
 

@@ -16,7 +16,7 @@ docker compose up -d
 
 三个可选的平台 Cookie 留空时不使用账号 Cookie。Cookie 中的 `$` 在 Compose 中需写成 `$$`，`#` 放在带引号的值中。修改配置后执行 `docker compose up -d`，不要只执行 `restart`。
 
-抖音通常可以匿名请求公开作品。小红书和 B 站的内容、画质受登录与账号权限影响。X 仅通过 `https://api.fxtwitter.com/status/{id}` 获取公开作品信息，只提交帖子 ID，不使用平台 Cookie。媒体仍由服务器下载和处理。
+抖音通常可以匿名请求公开作品。小红书和 B 站的内容、画质受登录与账号权限影响。X 仅通过 `https://api.fxtwitter.com/status/{id}` 和 `https://api.vxtwitter.com/i/status/{id}` 获取公开作品信息，只提交帖子 ID，不使用平台 Cookie。媒体仍由服务器下载和处理。
 
 ## 域名和反代
 
@@ -95,14 +95,14 @@ Content-Type: application/json
 
 `live_photo` 的 `url` 和 `motion_url` 来自同一张动态图片。把这两个地址交给第三方 Live Photo 快捷指令库进行配对和保存。`motion_photo_url` 供兼容 Motion Photo 的安卓相册使用。
 
-X 解析和媒体下载共用最多 3 次尝试。临时 404、网络错误等会触发重试，第二、三次尝试前分别等待 2 秒和 5 秒。重试期间同一任务的 `status` 保持 `running`，响应不包含 `error`。没有可下载媒体或没有 MP4 等明确错误会直接结束任务。
+X 解析和媒体下载共用最多 3 次尝试。FxTwitter 失败后立即改用 VxTwitter。如果仍然失败，等待 3 秒再试一次 FxTwitter。重试期间同一任务的 `status` 保持 `running`，响应不包含 `error`。服务端会在重新下载前清除本任务上一次尝试的临时文件。
 
 查询请求本身成功时返回 HTTP 200。请根据 JSON 最外层的 `status` 判断任务结果。最终失败时返回的字段示例如下。
 
 ```json
 {
   "status": "failed",
-  "error": {"code": "not_found", "message": "作品不存在或不可见"}
+  "error": {"code": "not_found", "message": "公共接口未能获取这条 X 帖子，可能暂时不可见，请稍后重试"}
 }
 ```
 
@@ -124,7 +124,7 @@ docker compose up -d
 
 - `收到请求` / `请求完成`：请求 ID、方法、接口、HTTP 状态、耗时。
 - `任务入队` / `排队位置更新`：任务 ID、当前位置、前方任务数、运行和等待数量。位置从 1 开始，包含正在执行的任务。
-- `执行步骤`：平台解析、浏览器等待、FxTwitter 公共 API、逐项下载、视频检查和 Live 图配对。
+- `执行步骤`：平台解析、浏览器等待、FxTwitter 和 VxTwitter 公共 API、逐项下载、视频检查和 Live 图配对。
 - `下载进度` / `下载完成`：每隔约 5 秒有数据时输出已下载字节和可用的百分比。
 - `任务完成` / `任务失败`：数量、画质、存储大小、总耗时，或失败步骤和错误类别。
 
